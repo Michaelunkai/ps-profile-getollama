@@ -37,6 +37,10 @@ try {
     & $exe @args
     $code = $LASTEXITCODE
 } finally {
-    foreach ($name in $clientEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    # Remove-Item for variables that were absent: pwsh turns a $null .NET argument into "".
+    foreach ($name in $clientEnv.Keys) {
+        if ($null -eq $saved[$name]) { Remove-Item -LiteralPath ('Env:' + $name) -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    }
 }
 exit $code

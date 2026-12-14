@@ -26,15 +26,28 @@ function Test-PathListed([string]$List, [string]$Dir) {
 }
 
 # bin (wrappers) first so a bare 'ollama' auto-starts the server; root keeps ollama.exe findable.
+# The user PATH is edited raw, keeping its value kind, so %VAR% entries are never expanded.
 $bin = Join-Path $root 'bin'
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-if (-not (Test-PathListed $userPath $bin) -and -not (Test-PathListed $machinePath $bin)) {
-    $userPath = if ([string]::IsNullOrEmpty($userPath)) { $bin } else { $bin + ';' + $userPath.TrimStart(';') }
-    [Environment]::SetEnvironmentVariable('Path', $userPath, 'User')
-}
-if (-not (Test-PathListed $userPath $root) -and -not (Test-PathListed $machinePath $root)) {
-    [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $root), 'User')
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+try {
+    $userPath = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
+    $newPath = $userPath
+    if (-not (Test-PathListed $newPath $bin) -and -not (Test-PathListed $machinePath $bin)) {
+        $newPath = if ([string]::IsNullOrEmpty($newPath)) { $bin } else { $bin + ';' + $newPath.TrimStart(';') }
+    }
+    if (-not (Test-PathListed $newPath $root) -and -not (Test-PathListed $machinePath $root)) {
+        $newPath = $newPath.TrimEnd(';') + ';' + $root
+    }
+    if ($newPath -ne $userPath) {
+        $key.SetValue('Path', $newPath, $kind)
+        [Environment]::SetEnvironmentVariable('GETOLLAMA_PATH_REFRESH', '1', 'User')   # broadcasts WM_SETTINGCHANGE
+        [Environment]::SetEnvironmentVariable('GETOLLAMA_PATH_REFRESH', [NullString]::Value, 'User')
+    }
+} finally {
+    $key.Close()
 }
 if (-not (Test-PathListed $env:Path $bin)) { $env:Path = $bin + ';' + $env:Path }
 if (-not (Test-PathListed $env:Path $root)) { $env:Path = $env:Path.TrimEnd(';') + ';' + $root }

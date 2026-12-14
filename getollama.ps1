@@ -198,6 +198,36 @@ try {
 
     # 4. environment ----------------------------------------------------------------
     Write-Step 'environment'
+
+    # First undo what the old ollama.ps1 leaked into this session (it never restored these), so
+    # nothing below reads or expands values that point into the install folder.
+    $profileDir = $null
+    try {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $profileDir = (Get-ItemProperty -LiteralPath ('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid) -ErrorAction Stop).ProfileImagePath
+    } catch { }
+    if ($profileDir -and $env:USERPROFILE -like ($InstallRoot + '*')) { $env:USERPROFILE = $profileDir; Write-Ok ('session USERPROFILE restored to ' + $profileDir) }
+    $userEnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    try {
+        if ($env:HOME -like ($InstallRoot + '*')) {
+            $raw = $null
+            if ($userEnvKey) { $raw = $userEnvKey.GetValue('HOME', $null, 'DoNotExpandEnvironmentNames') }
+            if ($raw) { $env:HOME = [Environment]::ExpandEnvironmentVariables($raw) } else { Remove-Item Env:HOME -ErrorAction SilentlyContinue }
+            Write-Ok 'session HOME restored'
+        }
+        foreach ($name in @('TEMP', 'TMP')) {
+            if ((Get-Item -LiteralPath ('Env:' + $name) -ErrorAction SilentlyContinue).Value -like ($InstallRoot + '*')) {
+                $raw = $null
+                if ($userEnvKey) { $raw = $userEnvKey.GetValue($name, $null, 'DoNotExpandEnvironmentNames') }
+                if (-not $raw) { $raw = '%USERPROFILE%\AppData\Local\Temp' }
+                Set-Item -Path ('Env:' + $name) -Value ([Environment]::ExpandEnvironmentVariables($raw))
+                Write-Ok ('session {0} restored' -f $name)
+            }
+        }
+    } finally {
+        if ($userEnvKey) { $userEnvKey.Close() }
+    }
+
     Set-UserEnv 'OLLAMA_MODELS' (Join-Path $InstallRoot 'models')
     Set-UserEnv 'OLLAMA_HOME' $InstallRoot
     # With an NVIDIA GPU, Ollama uses CUDA; its Vulkan probe only finds GPUs it then drops and
@@ -208,61 +238,52 @@ try {
             Write-Ok 'NVIDIA GPU found: Vulkan probe off for faster server start (set user OLLAMA_VULKAN=1 to undo)'
         }
     }
-    foreach ($name in @('OLLAMA_MODELS', 'OLLAMA_HOME', 'OLLAMA_HOST')) {
+    foreach ($name in @('OLLAMA_MODELS', 'OLLAMA_HOME')) {
         $machineValue = [Environment]::GetEnvironmentVariable($name, 'Machine')
-        if ($machineValue -and $name -ne 'OLLAMA_HOST' -and $machineValue.TrimEnd('\') -notlike ($InstallRoot + '*')) {
+        if ($machineValue -and $machineValue.TrimEnd('\') -notlike ($InstallRoot + '*')) {
             Write-Warn ('machine {0} = {1} (user value wins in new sessions)' -f $name, $machineValue)
         }
     }
+
     # PATH: <root>\bin (ollama.ps1 + ollama.cmd wrappers) must come before <root> (ollama.exe),
     # so a bare 'ollama' in PowerShell and in cmd.exe always goes through a wrapper that starts
     # the server. <root> stays on PATH for programs that look for ollama.exe itself.
+    # The user PATH is read raw and written back with its original value kind: going through
+    # [Environment] would expand %VAR% entries with this session's values and store them as text.
     $binDir = Join-Path $InstallRoot 'bin'
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $machineListed = Test-PathListed ([Environment]::GetEnvironmentVariable('Path', 'Machine')) $InstallRoot
-    $kept = @(@(('' + $userPath) -split ';') | Where-Object { $_.Trim() -ne '' -and $_.Trim().Trim('"').TrimEnd('\') -ine $binDir -and $_.Trim().Trim('"').TrimEnd('\') -ine $InstallRoot })
-    $rootIndex = -1
-    $entries = @(('' + $userPath) -split ';' | Where-Object { $_.Trim() -ne '' })
-    for ($i = 0; $i -lt $entries.Count; $i++) {
-        $e = $entries[$i].Trim().Trim('"').TrimEnd('\')
-        if ($e -ieq $binDir -or $e -ieq $InstallRoot) { $rootIndex = $i; break }
-    }
-    $insertAt = 0
-    if ($rootIndex -ge 0) { $insertAt = @($entries[0..$rootIndex] | Where-Object { $_.Trim().Trim('"').TrimEnd('\') -ine $binDir -and $_.Trim().Trim('"').TrimEnd('\') -ine $InstallRoot }).Count } else { $insertAt = $kept.Count }
-    $wanted = @($binDir); if (-not $machineListed) { $wanted += $InstallRoot }
-    $newEntries = @()
-    if ($insertAt -gt 0) { $newEntries += $kept[0..($insertAt - 1)] }
-    $newEntries += $wanted
-    if ($insertAt -lt $kept.Count) { $newEntries += $kept[$insertAt..($kept.Count - 1)] }
-    $newUserPath = $newEntries -join ';'
-    if ($newUserPath -ne (('' + $userPath).TrimEnd(';'))) {
-        [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
-        Write-Ok ('user PATH: {0} before {1}' -f $binDir, $InstallRoot)
+    $pathKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $userPath = [string]$pathKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        $pathKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($pathKey.GetValueNames() -contains 'Path') { $pathKind = $pathKey.GetValueKind('Path') }
+        $entries = @($userPath -split ';' | Where-Object { $_.Trim() -ne '' })
+        $isOurs = { param($e) $x = [Environment]::ExpandEnvironmentVariables($e.Trim().Trim('"')).TrimEnd('\'); ($x -ieq $binDir -or $x -ieq $InstallRoot) }
+        $kept = @($entries | Where-Object { -not (& $isOurs $_) })
+        $insertAt = $kept.Count
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            if (& $isOurs $entries[$i]) { $insertAt = @($entries[0..$i] | Where-Object { -not (& $isOurs $_) }).Count; break }
+        }
+        $wanted = @($binDir); if (-not $machineListed) { $wanted += $InstallRoot }
+        $newEntries = @()
+        if ($insertAt -gt 0) { $newEntries += $kept[0..($insertAt - 1)] }
+        $newEntries += $wanted
+        if ($insertAt -lt $kept.Count) { $newEntries += $kept[$insertAt..($kept.Count - 1)] }
+        $newUserPath = $newEntries -join ';'
+        if ($newUserPath -ne $userPath.TrimEnd(';')) {
+            $pathKey.SetValue('Path', $newUserPath, $pathKind)
+            # Tell Explorer and new processes (WM_SETTINGCHANGE) without compiling a P/Invoke.
+            [Environment]::SetEnvironmentVariable('GETOLLAMA_PATH_REFRESH', '1', 'User')
+            [Environment]::SetEnvironmentVariable('GETOLLAMA_PATH_REFRESH', [NullString]::Value, 'User')   # [NullString]: pwsh would pass "" for $null
+            Write-Ok ('user PATH: {0} before {1}' -f $binDir, $InstallRoot)
+        }
+    } finally {
+        $pathKey.Close()
     }
     if ($machineListed) { Write-Warn ('{0} is on the machine PATH, which precedes the user PATH: cmd.exe may run ollama.exe without auto-start' -f $InstallRoot) }
     $procEntries = @(@($env:Path -split ';') | Where-Object { $_.Trim() -ne '' -and $_.Trim().Trim('"').TrimEnd('\') -ine $binDir })
     $env:Path = (@($binDir) + $procEntries) -join ';'
     if (-not (Test-PathListed $env:Path $InstallRoot)) { $env:Path = $env:Path + ';' + $InstallRoot }
-
-    # Undo what the old ollama.ps1 leaked into this session (it never restored these).
-    $profileDir = $null
-    try {
-        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $profileDir = (Get-ItemProperty -LiteralPath ('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid) -ErrorAction Stop).ProfileImagePath
-    } catch { }
-    if ($profileDir -and $env:USERPROFILE -like ($InstallRoot + '*')) { $env:USERPROFILE = $profileDir; Write-Ok ('session USERPROFILE restored to ' + $profileDir) }
-    if ($env:HOME -like ($InstallRoot + '*')) {
-        $env:HOME = [Environment]::GetEnvironmentVariable('HOME', 'User')
-        if (-not $env:HOME) { Remove-Item Env:HOME -ErrorAction SilentlyContinue }
-        Write-Ok 'session HOME restored'
-    }
-    foreach ($name in @('TEMP', 'TMP')) {
-        if ((Get-Item -LiteralPath ('Env:' + $name) -ErrorAction SilentlyContinue).Value -like ($InstallRoot + '*')) {
-            $raw = (Get-Item -LiteralPath 'HKCU:\Environment').GetValue($name, $null, 'DoNotExpandEnvironmentNames')
-            if ($raw -and $profileDir) { $raw = $raw -replace '%USERPROFILE%', $profileDir.Replace('$', '$$') }
-            if ($raw) { Set-Item -Path ('Env:' + $name) -Value ([Environment]::ExpandEnvironmentVariables($raw)); Write-Ok ('session {0} restored' -f $name) }
-        }
-    }
 
     # 5. port -----------------------------------------------------------------------
     Write-Step 'server port'

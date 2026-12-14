@@ -210,7 +210,11 @@ try {
                 $server = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $cmdLine -WorkingDirectory $root -WindowStyle Hidden -PassThru
                 $null = $server.Handle   # keep the handle so ExitCode is readable after exit
             } finally {
-                foreach ($n in $serverEnv.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
+                # Remove-Item for variables that were absent: pwsh turns a $null .NET argument into "".
+                foreach ($n in $serverEnv.Keys) {
+                    if ($null -eq $saved[$n]) { Remove-Item -LiteralPath ('Env:' + $n) -ErrorAction SilentlyContinue }
+                    else { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
+                }
             }
 
             while (-not $ready -and (Get-Date) -lt $deadline) {

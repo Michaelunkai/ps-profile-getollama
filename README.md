@@ -65,5 +65,11 @@ The PowerShell profile keeps a thin launcher (`profile-function.ps1`): it runs t
 
 Windows 11, PowerShell 5.1 and 7, Ollama 0.34.0, RTX 5080: cold start from PS 5.1 with profile
 (`olll`), pwsh 7, bare `ollama list` in cmd.exe, four concurrent cold callers (one server, all exit 0),
-`--version` without a server, stale `OLLAMA_HOST=127.0.0.1:11434` in the session, and a clear error
-for a reserved port. Cold start about 8 s, warm about 0.5 s.
+`--version` without a server, stale `OLLAMA_HOST=127.0.0.1:11434` in the session, a clear error
+for a reserved port, `getollama` from PS 5.1 and pwsh 7, from a session polluted by the old launcher
+(restored, user PATH byte-identical), and standalone from this repo's raw `getollama.ps1`.
+Cold start about 8-11 s, warm about 0.5 s.
+
+Notes: the user PATH is edited raw with its registry value kind kept (going through
+`[Environment]` would expand `%VAR%` entries with the session's values). Absent variables are
+restored with `Remove-Item Env:`, because pwsh passes `$null` to .NET as `""`.
